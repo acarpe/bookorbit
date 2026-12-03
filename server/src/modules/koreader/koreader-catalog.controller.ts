@@ -14,6 +14,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { RouteConfig } from '@nestjs/platform-fastify';
 import type { FastifyReply } from 'fastify';
 
 import { KOREADER_DASHBOARD_SECTION_TYPE } from '@bookorbit/types';
@@ -133,6 +134,7 @@ export class KoreaderCatalogController {
   }
 
   @Get('files/:fileId/download')
+  @RouteConfig({ compress: false })
   download(
     @CurrentUser() user: RequestUser,
     @Param('fileId', ParseIntPipe) fileId: number,

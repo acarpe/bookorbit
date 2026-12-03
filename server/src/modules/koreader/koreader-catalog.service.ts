@@ -58,6 +58,7 @@ import { mapWithConcurrency } from '../../common/utils/batch.utils';
 import { imageContentTypeFromPath } from '../../common/image-content-type';
 import type { RequestUser } from '../../common/types/request-user';
 import { contentDispositionHeader } from '../../common/utils/content-disposition.utils';
+import { requestConditionalHeaders, sendFileResponse } from '../../common/utils/file-range.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { DeliverySelectionService } from '../book/delivery-selection.service';
 import type { ReadAloudDeliveryVariant } from '@bookorbit/types';
@@ -828,15 +829,9 @@ export class KoreaderCatalogService {
       mediaOverlayAvailable: false,
     });
 
-    try {
-      const { size } = await stat(file.absolutePath);
-      reply.header('Content-Disposition', contentDispositionHeader('attachment', filename, 'download'));
-      reply.header('Content-Length', size);
-      reply.type(fileMimeType(format));
-      reply.send(createReadStream(file.absolutePath));
-    } catch {
-      throw new NotFoundException('File not found on disk');
-    }
+    reply.header('Content-Disposition', contentDispositionHeader('attachment', filename, 'download'));
+    reply.type(fileMimeType(format));
+    await sendFileResponse(reply, { id: fileId, path: file.absolutePath }, requestConditionalHeaders(reply));
   }
 
   private async getLibraryEntries(user: RequestUser, visibility: CatalogVisibility): Promise<KoreaderCatalogEntry[]> {

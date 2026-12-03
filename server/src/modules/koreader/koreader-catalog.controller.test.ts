@@ -3,6 +3,7 @@ import { GUARDS_METADATA, HTTP_CODE_METADATA, METHOD_METADATA, PATH_METADATA } f
 
 import { IS_PUBLIC_KEY } from '../../common/decorators/public.decorator';
 import { KoreaderAuthGuard } from './koreader-auth.guard';
+import { FASTIFY_ROUTE_CONFIG_METADATA } from '@nestjs/platform-fastify/constants.js';
 import { KoreaderCatalogController } from './koreader-catalog.controller';
 
 function makeController() {
@@ -108,5 +109,9 @@ describe('KoreaderCatalogController', () => {
 
     await controller.dashboardSection(user, 'smart-scope', { smartScopeId: 5 });
     expect(catalogService.getDashboardSection).toHaveBeenCalledWith(user, { type: 'smart-scope', smartScopeId: 5 });
+  });
+
+  it('keeps the catalog book download out of response compression, so ranges address the stored bytes', () => {
+    expect(Reflect.getMetadata(FASTIFY_ROUTE_CONFIG_METADATA, KoreaderCatalogController.prototype.download)).toEqual({ compress: false });
   });
 });

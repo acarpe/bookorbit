@@ -6,6 +6,11 @@ vi.mock('fs/promises', () => ({
   stat: vi.fn(),
 }));
 
+vi.mock('../../common/utils/file-range.utils', () => ({
+  requestConditionalHeaders: vi.fn(() => ({ range: 'bytes=100-', ifRange: '"current"' })),
+  sendFileResponse: vi.fn(() => Promise.resolve({ status: 206, size: 1234 })),
+}));
+
 import { createReadStream } from 'fs';
 import { join } from 'path';
 import { stat } from 'fs/promises';
@@ -13,6 +18,7 @@ import { BadRequestException, ForbiddenException, InternalServerErrorException, 
 import { DEFAULT_KOREADER_DEVICE_PATTERN } from '@bookorbit/types';
 import type { MockedFunction } from 'vitest';
 
+import { sendFileResponse } from '../../common/utils/file-range.utils';
 import { formatSeriesIndex } from '../../common/utils/series-index-format.utils';
 import { makeUser } from '../../common/test-utils/make-user';
 import { KoreaderCatalogBooksQueryDto, KoreaderCatalogBooksSearchDto, KoreaderCatalogManifestQueryDto } from './dto/koreader-catalog-query.dto';
@@ -20,6 +26,9 @@ import { KoreaderCatalogService } from './koreader-catalog.service';
 
 const mockCreateReadStream = createReadStream as MockedFunction<typeof createReadStream>;
 const mockStat = stat as MockedFunction<typeof stat>;
+const mockSendFileResponse = vi.mocked(sendFileResponse);
+const STORED_FILE = { id: 100, path: '/path/to/library/dune.epub' };
+const CONDITIONAL_HEADERS = { range: 'bytes=100-', ifRange: '"current"' };
 
 function makeReply() {
   const reply = {
@@ -1308,9 +1317,8 @@ describe('KoreaderCatalogService', () => {
       'Content-Disposition',
       `attachment; filename="Dune - Frank Herbert.epub"; filename*=UTF-8''Dune%20-%20Frank%20Herbert.epub`,
     );
-    expect(reply.header).toHaveBeenCalledWith('Content-Length', 1234);
     expect(reply.type).toHaveBeenCalledWith('application/epub+zip');
-    expect(mockCreateReadStream).toHaveBeenCalledWith('/path/to/library/dune.epub');
+    expect(mockSendFileResponse).toHaveBeenCalledExactlyOnceWith(reply, STORED_FILE, CONDITIONAL_HEADERS);
   });
 
   it('encodes non-ASCII content file download filenames for Content-Disposition', async () => {
@@ -1324,9 +1332,8 @@ describe('KoreaderCatalogService', () => {
       'Content-Disposition',
       `attachment; filename="Dune_s Caf_ - Frank Herbert.epub"; filename*=UTF-8''Dune%E2%80%99s%20Caf%C3%A9%20-%20Frank%20Herbert.epub`,
     );
-    expect(reply.header).toHaveBeenCalledWith('Content-Length', 1234);
     expect(reply.type).toHaveBeenCalledWith('application/epub+zip');
-    expect(mockCreateReadStream).toHaveBeenCalledWith('/path/to/library/dune.epub');
+    expect(mockSendFileResponse).toHaveBeenCalledExactlyOnceWith(reply, STORED_FILE, CONDITIONAL_HEADERS);
   });
 
   it('rejects non-content file downloads and missing thumbnails', async () => {
@@ -2333,6 +2340,7 @@ describe('KoreaderCatalogService', () => {
       await expect(service.streamFile(makeUser({ id: 7 }), 100, reply as never)).rejects.toBeInstanceOf(InternalServerErrorException);
 
       expect(mockCreateReadStream).not.toHaveBeenCalledWith('/books/dune.epub');
+      expect(mockSendFileResponse).not.toHaveBeenCalled();
       expect(reply.send).not.toHaveBeenCalled();
     });
 
@@ -2343,7 +2351,7 @@ describe('KoreaderCatalogService', () => {
       await service.streamFile(makeUser({ id: 7 }), 100, reply as never);
 
       expect(bookService.createAudiolessEpubDownload).not.toHaveBeenCalled();
-      expect(mockCreateReadStream).toHaveBeenCalledWith('/path/to/library/dune.epub');
+      expect(mockSendFileResponse).toHaveBeenCalledExactlyOnceWith(reply, STORED_FILE, CONDITIONAL_HEADERS);
     });
 
     it('rejects a file that is not library content', async () => {
