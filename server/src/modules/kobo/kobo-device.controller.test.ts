@@ -1,6 +1,7 @@
 import { RequestMethod } from '@nestjs/common';
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 
+import { FASTIFY_ROUTE_CONFIG_METADATA } from '@nestjs/platform-fastify/constants.js';
 import { KoboDeviceController } from './kobo-device.controller';
 
 function makeReply() {
@@ -258,5 +259,9 @@ describe('KoboDeviceController', () => {
     await controller.proxy({ deviceToken: 'tok-123' } as never, req as never, reply as never);
 
     expect(proxyService.forward).toHaveBeenCalledWith(req, reply, 'tok-123');
+  });
+
+  it('keeps the Kobo book download out of response compression, so ranges address the stored bytes', () => {
+    expect(Reflect.getMetadata(FASTIFY_ROUTE_CONFIG_METADATA, KoboDeviceController.prototype.download)).toEqual({ compress: false });
   });
 });
