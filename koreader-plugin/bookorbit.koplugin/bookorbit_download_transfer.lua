@@ -169,13 +169,15 @@ function Transfer.run(opts)
     local slug = resumeSlug(opts.resume_key)
     if slug and active[slug] then slug = nil end
     local base = slug and ("bo_r" .. slug) or string.format("bo_%d_%d", opts.generation or 0, os.time())
-    if slug then active[slug] = true end
 
     local temp_path = dir .. "/" .. base .. ".part"
     local progress_path = dir .. "/" .. base .. ".progress"
     if not Transfer.isInsideRoot(root, temp_path) or not Transfer.isInsideRoot(root, progress_path) then
         return nil, "unsafe_destination"
     end
+    -- Reserved only once nothing can return early, or a refused run would hold
+    -- the name and every later attempt at this file would lose its resume.
+    if slug then active[slug] = true end
 
     local state = {
         progress_path = progress_path,

@@ -434,6 +434,35 @@ assertEqual(requested, false, "linked staged files never start a transfer")
 links[part_link] = nil
 os.time = real_time
 
+-- A resumable name that fails the containment check is not reserved, so the
+-- next attempt at the same file still gets it.
+local resumable_link = "/downloads/.bookorbit-tmp/bo_rf48.part"
+links[resumable_link] = true
+local linked_resumable, linked_resumable_err = Transfer.run{
+    root = "/downloads",
+    destination = "/downloads/Books/j.epub",
+    generation = 16,
+    resume_key = "f48",
+    perform = function() requested = true end,
+}
+assertEqual(linked_resumable, nil, "a linked resumable staged file is rejected")
+assertEqual(linked_resumable_err, "unsafe_destination", "a linked resumable staged file reports a path failure")
+links[resumable_link] = nil
+resume_opts = nil
+Transfer.run{
+    root = "/downloads",
+    destination = "/downloads/Books/j.epub",
+    generation = 17,
+    resume_key = "f48",
+    is_current = function() return true end,
+    perform = function(download_opts)
+        resume_opts = download_opts
+        files[download_opts.temp_path] = { size = 1, modified = now }
+        return { temp_path = download_opts.temp_path, bytes = 1 }
+    end,
+}
+assertEqual(resume_opts.temp_path, "/downloads/.bookorbit-tmp/bo_rf48.part", "a refused run releases its resume key")
+
 os.rename = real_rename
 os.remove = real_os_remove
 
