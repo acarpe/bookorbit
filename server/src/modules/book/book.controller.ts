@@ -26,7 +26,7 @@ import { KeyReadSafe } from '../../common/decorators/api-key-policy.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { contentDispositionHeader } from '../../common/utils/content-disposition.utils';
-import { fileValidators, planFileResponse, type FileConditionalHeaders } from '../../common/utils/file-range.utils';
+import { sendFileResponse } from '../../common/utils/file-range.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { ForbidPermission } from '../../common/decorators/forbid-permission.decorator';
@@ -415,7 +415,7 @@ export class BookController {
 
     reply.header('Content-Disposition', contentDispositionHeader('inline', file.originalFilename, 'download'));
     reply.type(resolveBookMimeType(file.format));
-    this.sendBookFile(reply, { id: fileId, path: file.path, size: file.size, mtimeMs: file.mtimeMs }, { range: rangeHeader, ifRange, ifNoneMatch });
+    await sendFileResponse(reply, { id: fileId, path: file.path }, { range: rangeHeader, ifRange, ifNoneMatch });
   }
 
   @Get('files/:fileId/download')
@@ -431,9 +431,9 @@ export class BookController {
   ) {
     const event = 'book.download_file';
     const startedAt = Date.now();
-    this.logger.log(`[${event}] [start] fileId=${fileId} userId=${user.id} - download file started`);
+    this.logger.log(`[${event}] [start] fileId=${fileId} userId=${user.id} range="${sanitizeLogValue(rangeHeader ?? '')}" - download file started`);
     try {
-      const { path, size, mtimeMs, format, bookId, mediaOverlayAvailable } = await this.bookService.getFileInfo(fileId, user);
+      const { path, format, bookId, mediaOverlayAvailable } = await this.bookService.getFileInfo(fileId, user);
       const mimeType = resolveBookMimeType(format);
       const filename = await this.bookService.resolveDownloadFilename({
         bookId,
@@ -444,9 +444,9 @@ export class BookController {
 
       reply.header('Content-Disposition', contentDispositionHeader('attachment', filename, 'download'));
       reply.type(mimeType);
-      this.sendBookFile(reply, { id: fileId, path, size, mtimeMs }, { range: rangeHeader, ifRange, ifNoneMatch });
+      const { status, size } = await sendFileResponse(reply, { id: fileId, path }, { range: rangeHeader, ifRange, ifNoneMatch });
       this.logger.log(
-        `[${event}] [end] fileId=${fileId} userId=${user.id} durationMs=${Date.now() - startedAt} sizeBytes=${size} - download file completed`,
+        `[${event}] [end] fileId=${fileId} userId=${user.id} durationMs=${Date.now() - startedAt} status=${status} sizeBytes=${size} - download file completed`,
       );
     } catch (err) {
       const errorClass = err instanceof Error ? err.name : 'Error';
@@ -854,38 +854,6 @@ export class BookController {
   @Get(':id')
   getDetail(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: RequestUser) {
     return this.bookService.getDetail(id, user);
-  }
-
-  private sendBookFile(
-    reply: FastifyReply,
-    file: { id: number; path: string; size: number; mtimeMs: number },
-    conditionalHeaders: FileConditionalHeaders,
-  ): void {
-    const validators = fileValidators(file);
-    reply.header('Accept-Ranges', 'bytes');
-    reply.header('ETag', validators.etag);
-    reply.header('Last-Modified', validators.lastModified);
-    reply.header('Cache-Control', 'private, no-cache');
-
-    const plan = planFileResponse(file.size, validators, conditionalHeaders);
-    switch (plan.kind) {
-      case 'not-modified':
-        reply.status(304).send();
-        return;
-      case 'unsatisfiable':
-        reply.status(416).header('Content-Range', `bytes */${file.size}`).send();
-        return;
-      case 'partial':
-        reply.status(206);
-        reply.header('Content-Range', `bytes ${plan.start}-${plan.end}/${file.size}`);
-        reply.header('Content-Length', plan.end - plan.start + 1);
-        reply.send(createReadStream(file.path, { start: plan.start, end: plan.end }));
-        return;
-      case 'full':
-        reply.header('Content-Length', file.size);
-        reply.send(createReadStream(file.path));
-        return;
-    }
   }
 
   private parseBookIdsQuery(raw: string | undefined): number[] {

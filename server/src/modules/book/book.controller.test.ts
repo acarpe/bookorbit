@@ -2,7 +2,10 @@ import { BadRequestException, ForbiddenException, HttpException, HttpStatus, Not
 import type { MockedFunction } from 'vitest';
 import { ZipArchive } from 'archiver';
 import { createReadStream } from 'fs';
-import { stat } from 'fs/promises';
+import { mkdtemp, rm, stat, utimes, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import type { Readable } from 'stream';
 import { AuditAction, AuditResource, BULK_RUN_MAX_UNFINISHED, Permission } from '@bookorbit/types';
 
 import type { RequestUser } from '../../common/types/request-user';
@@ -121,6 +124,30 @@ function makeReply() {
   };
 }
 
+const BOOK_MTIME = new Date(Date.UTC(2026, 0, 2, 3, 4, 5));
+let fixtureRoot: string;
+
+function bookBytes(size: number): Buffer {
+  return Buffer.from(Array.from({ length: size }, (_, index) => index % 251));
+}
+
+/** A real file, so the routes stat and stream the descriptor they open. */
+async function bookFile(name: string, size: number): Promise<string> {
+  const path = join(fixtureRoot, name);
+  await writeFile(path, bookBytes(size));
+  await utimes(path, BOOK_MTIME, BOOK_MTIME);
+  return path;
+}
+
+/** Drains the stream handed to `reply.send`, which also closes its descriptor. */
+async function sentBytes(reply: unknown): Promise<Buffer | undefined> {
+  const payload = (reply as { send: { mock: { calls: unknown[][] } } }).send.mock.calls.at(-1)?.[0] as Readable | undefined;
+  if (!payload) return undefined;
+  const chunks: Buffer[] = [];
+  for await (const chunk of payload) chunks.push(Buffer.from(chunk as Buffer));
+  return Buffer.concat(chunks);
+}
+
 function mockZipArchiveOnce(archive: unknown) {
   (ZipArchive as unknown as vi.Mock).mockImplementationOnce(
     class {
@@ -186,6 +213,14 @@ function makeController() {
 }
 
 describe('BookController', () => {
+  beforeAll(async () => {
+    fixtureRoot = await mkdtemp(join(tmpdir(), 'book-controller-'));
+  });
+
+  afterAll(async () => {
+    await rm(fixtureRoot, { recursive: true, force: true });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockStat.mockReset();
@@ -288,8 +323,7 @@ describe('BookController', () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getFileInfo.mockResolvedValue({
-      path: '/tmp/book.epub',
-      size: 100,
+      path: await bookFile('book.epub', 100),
       format: 'epub',
       bookId: 5,
       originalFilename: 'book.epub',
@@ -301,15 +335,14 @@ describe('BookController', () => {
     expect(headers['Accept-Ranges']).toBe('bytes');
     expect(headers['Content-Disposition']).toBe(`attachment; filename="caf_.epub"; filename*=UTF-8''caf%C3%A9.epub`);
     expect(reply.type).toHaveBeenCalledWith('application/epub+zip');
-    expect(mockCreateReadStream).toHaveBeenCalledWith('/tmp/book.epub');
+    expect(await sentBytes(reply)).toEqual(bookBytes(100));
   });
 
   it('serves inline content-disposition for file stream route', async () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getFileInfo.mockResolvedValue({
-      path: '/tmp/book.epub',
-      size: 100,
+      path: await bookFile('book.epub', 100),
       format: 'epub',
       bookId: 5,
       originalFilename: 'book.epub',
@@ -318,14 +351,14 @@ describe('BookController', () => {
     await controller.serveFile(1, makeUser(), undefined, reply);
 
     expect(headers['Content-Disposition']).toBe(`inline; filename="book.epub"; filename*=UTF-8''book.epub`);
+    await sentBytes(reply);
   });
 
   it('serves partial content for valid byte ranges', async () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getFileInfo.mockResolvedValue({
-      path: '/tmp/book.pdf',
-      size: 500,
+      path: await bookFile('book.pdf', 500),
       format: 'pdf',
       bookId: 5,
       originalFilename: 'book.pdf',
@@ -336,15 +369,14 @@ describe('BookController', () => {
     expect(reply.status).toHaveBeenCalledWith(206);
     expect(headers['Content-Range']).toBe('bytes 10-19/500');
     expect(headers['Content-Length']).toBe(10);
-    expect(mockCreateReadStream).toHaveBeenCalledWith('/tmp/book.pdf', { start: 10, end: 19 });
+    expect(await sentBytes(reply)).toEqual(bookBytes(500).subarray(10, 20));
   });
 
   it('returns 416 for unsatisfiable ranges instead of attempting stream', async () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getFileInfo.mockResolvedValue({
-      path: '/tmp/book.epub',
-      size: 100,
+      path: await bookFile('book.epub', 100),
       format: 'epub',
       bookId: 5,
       originalFilename: 'book.epub',
@@ -354,17 +386,13 @@ describe('BookController', () => {
 
     expect(reply.status).toHaveBeenCalledWith(416);
     expect(headers['Content-Range']).toBe('bytes */100');
-    expect(mockCreateReadStream).not.toHaveBeenCalled();
+    expect(reply.send).toHaveBeenCalledWith();
   });
 
   describe('file byte routes', () => {
-    const MTIME_MS = Date.UTC(2026, 0, 2, 3, 4, 5);
-
-    function mockFile(bookService: ReturnType<typeof makeController>['bookService'], format = 'pdf') {
+    async function mockFile(bookService: ReturnType<typeof makeController>['bookService'], format = 'pdf') {
       bookService.getFileInfo.mockResolvedValue({
-        path: `/tmp/book.${format}`,
-        size: 500,
-        mtimeMs: MTIME_MS,
+        path: await bookFile(`book.${format}`, 500),
         format,
         bookId: 5,
         originalFilename: `book.${format}`,
@@ -376,7 +404,7 @@ describe('BookController', () => {
     it('sends validators and a revalidate-every-time cache policy with the whole file', async () => {
       const { controller, bookService } = makeController();
       const { reply, headers } = makeReply();
-      mockFile(bookService);
+      await mockFile(bookService);
 
       await controller.serveFile(1, makeUser(), undefined, reply);
 
@@ -386,16 +414,16 @@ describe('BookController', () => {
       expect(headers['Accept-Ranges']).toBe('bytes');
       expect(headers['Content-Length']).toBe(500);
       expect(reply.status).not.toHaveBeenCalled();
-      expect(mockCreateReadStream).toHaveBeenCalledWith('/tmp/book.pdf');
+      expect(await sentBytes(reply)).toEqual(bookBytes(500));
     });
 
     it('resumes from If-Range when it carries the current ETag', async () => {
       const { controller, bookService } = makeController();
       const first = makeReply();
-      mockFile(bookService);
+      await mockFile(bookService);
       await controller.serveFile(1, makeUser(), undefined, first.reply);
+      await sentBytes(first.reply);
       const etag = first.headers['ETag'] as string;
-      mockCreateReadStream.mockClear();
 
       const { reply, headers } = makeReply();
       await controller.serveFile(1, makeUser(), 'bytes=200-', reply, etag);
@@ -403,57 +431,71 @@ describe('BookController', () => {
       expect(reply.status).toHaveBeenCalledWith(206);
       expect(headers['Content-Range']).toBe('bytes 200-499/500');
       expect(headers['Content-Length']).toBe(300);
-      expect(mockCreateReadStream).toHaveBeenCalledWith('/tmp/book.pdf', { start: 200, end: 499 });
+      expect(await sentBytes(reply)).toEqual(bookBytes(500).subarray(200));
     });
 
     it('restarts with the whole file when If-Range names a file that has since changed', async () => {
       const { controller, bookService } = makeController();
       const { reply, headers } = makeReply();
-      mockFile(bookService);
+      await mockFile(bookService);
 
       await controller.serveFile(1, makeUser(), 'bytes=200-', reply, '"stale"');
 
       expect(reply.status).not.toHaveBeenCalled();
       expect(headers['Content-Range']).toBeUndefined();
       expect(headers['Content-Length']).toBe(500);
-      expect(mockCreateReadStream).toHaveBeenCalledWith('/tmp/book.pdf');
+      expect(await sentBytes(reply)).toEqual(bookBytes(500));
+    });
+
+    it('restarts with the whole file when If-Range carries a date', async () => {
+      const { controller, bookService } = makeController();
+      const { reply, headers } = makeReply();
+      await mockFile(bookService);
+
+      await controller.serveFile(1, makeUser(), 'bytes=200-', reply, 'Fri, 02 Jan 2026 03:04:05 GMT');
+
+      expect(reply.status).not.toHaveBeenCalled();
+      expect(headers['Content-Length']).toBe(500);
+      await sentBytes(reply);
     });
 
     it('serves suffix ranges and clamps an end past the file', async () => {
       const { controller, bookService } = makeController();
-      mockFile(bookService);
+      await mockFile(bookService);
 
       const suffix = makeReply();
       await controller.serveFile(1, makeUser(), 'bytes=-100', suffix.reply);
       expect(suffix.headers['Content-Range']).toBe('bytes 400-499/500');
+      expect(await sentBytes(suffix.reply)).toEqual(bookBytes(500).subarray(400));
 
       const clamped = makeReply();
       await controller.serveFile(1, makeUser(), 'bytes=450-9999', clamped.reply);
       expect(clamped.reply.status).toHaveBeenCalledWith(206);
       expect(clamped.headers['Content-Range']).toBe('bytes 450-499/500');
       expect(clamped.headers['Content-Length']).toBe(50);
+      expect(await sentBytes(clamped.reply)).toEqual(bookBytes(500).subarray(450));
     });
 
     it('answers 304 when If-None-Match matches on a plain GET', async () => {
       const { controller, bookService } = makeController();
       const first = makeReply();
-      mockFile(bookService);
+      await mockFile(bookService);
       await controller.serveFile(1, makeUser(), undefined, first.reply);
-      mockCreateReadStream.mockClear();
+      await sentBytes(first.reply);
 
       const { reply } = makeReply();
       await controller.serveFile(1, makeUser(), undefined, reply, undefined, first.headers['ETag'] as string);
 
       expect(reply.status).toHaveBeenCalledWith(304);
-      expect(mockCreateReadStream).not.toHaveBeenCalled();
+      expect(reply.send).toHaveBeenCalledWith();
     });
 
     it('honours Range on the download route with the same validators as serve', async () => {
       const { controller, bookService } = makeController();
-      mockFile(bookService, 'epub');
+      await mockFile(bookService, 'epub');
       const served = makeReply();
       await controller.serveFile(1, makeUser(), undefined, served.reply);
-      mockCreateReadStream.mockClear();
+      await sentBytes(served.reply);
 
       const { reply, headers } = makeReply();
       await controller.downloadFile(1, makeUser(), reply, 'bytes=100-199', served.headers['ETag'] as string);
@@ -462,7 +504,21 @@ describe('BookController', () => {
       expect(headers['Content-Disposition']).toContain('attachment');
       expect(reply.status).toHaveBeenCalledWith(206);
       expect(headers['Content-Range']).toBe('bytes 100-199/500');
-      expect(mockCreateReadStream).toHaveBeenCalledWith('/tmp/book.epub', { start: 100, end: 199 });
+      expect(await sentBytes(reply)).toEqual(bookBytes(500).subarray(100, 200));
+    });
+
+    it('answers 404 when the file disappears between the access check and the open', async () => {
+      const { controller, bookService } = makeController();
+      bookService.getFileInfo.mockResolvedValue({
+        path: join(fixtureRoot, 'vanished.epub'),
+        format: 'epub',
+        bookId: 5,
+        originalFilename: 'vanished.epub',
+        mediaOverlayAvailable: false,
+      });
+      bookService.resolveDownloadFilename.mockResolvedValue('vanished.epub');
+
+      await expect(controller.downloadFile(1, makeUser(), makeReply().reply)).rejects.toBeInstanceOf(NotFoundException);
     });
 
     it('opts every raw file route out of response compression', () => {
@@ -1243,8 +1299,7 @@ describe('BookController', () => {
     const { controller, bookService } = makeController();
     const { reply, headers } = makeReply();
     bookService.getFileInfo.mockResolvedValue({
-      path: '/tmp/book.epub',
-      size: 100,
+      path: await bookFile('book.epub', 100),
       format: 'epub',
       bookId: 5,
       originalFilename: 'book.epub',
@@ -1254,6 +1309,7 @@ describe('BookController', () => {
     await controller.downloadFile(1, makeUser(), reply);
 
     expect(headers['Content-Disposition']).toBe(`attachment; filename="ok-__-_.epub"; filename*=UTF-8''ok-%F0%9F%98%80-.epub`);
+    await sentBytes(reply);
   });
 
   describe('bulkEditMetadata', () => {
