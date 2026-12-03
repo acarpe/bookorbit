@@ -1107,6 +1107,7 @@ function CatalogBulkDownload.install(Catalog)
             expected_bytes = total,
             expected_hash = file.fileHash,
             hash = "partial_md5",
+            resume_key = self:downloadResumeKey(file),
             on_progress = onProgress,
             is_current = function()
                 return ctx == self.bulk_ctx
