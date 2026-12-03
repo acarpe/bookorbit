@@ -324,6 +324,23 @@ Transfer.run{
 assertEqual(attempts, 1, "a response the client refused is not retried")
 assertEqual(#removed, 1, "a refused response removes its temporary file")
 
+-- A body that does not add up to the advertised size will not add up on a
+-- second try either, and the second try would be a whole new download.
+attempts = 0
+removed = {}
+Transfer.run{
+    root = "/downloads",
+    destination = "/downloads/Books/g.epub",
+    generation = 11,
+    resume_key = "f45",
+    perform = function()
+        attempts = attempts + 1
+        return nil, "size_mismatch"
+    end,
+}
+assertEqual(attempts, 1, "a size mismatch is not retried")
+assertEqual(#removed, 1, "a size mismatch removes its temporary file")
+
 -- Cancelling during the first attempt stops the retry instead of spending the
 -- link on a file the user no longer wants.
 attempts = 0

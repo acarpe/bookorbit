@@ -37,6 +37,7 @@ local FATAL_ERRORS = {
     cancelled = true,
     empty_response = true,
     response_too_large = true,
+    size_mismatch = true,
     too_many_redirects = true,
     unexpected_content_type = true,
     unsafe_destination = true,
