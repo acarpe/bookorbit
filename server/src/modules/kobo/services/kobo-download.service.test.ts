@@ -9,6 +9,7 @@ import { createReadStream } from 'fs';
 import { mkdtemp, open, rm, stat } from 'fs/promises';
 
 import { computeFileHashFromHandle } from '../../../common/utils/file-hash.utils';
+import { fileValidators } from '../../../common/utils/file-range.utils';
 import { AudiolessEpubService } from '../../book/audioless-epub.service';
 import { KoboDownloadRepository } from '../kobo-download.repository';
 import { KoboBookAccessService } from './kobo-book-access.service';
@@ -31,6 +32,8 @@ const SOURCE_FILE = {
   sizeBytes: 5 * 1024 * 1024,
   mediaOverlayAvailable: false,
 };
+const MTIME_NS = 1_700_000_000_000_000_000n;
+const INODE = 7n;
 const statMock = vi.mocked(stat);
 const openMock = vi.mocked(open);
 const hashMock = vi.mocked(computeFileHashFromHandle);
@@ -50,8 +53,14 @@ function makeDeps() {
   };
 }
 
-function makeReply() {
-  return { header: vi.fn().mockReturnThis(), type: vi.fn().mockReturnThis(), send: vi.fn().mockReturnThis() };
+function makeReply(requestHeaders: Record<string, string> = {}) {
+  return {
+    request: { headers: requestHeaders },
+    header: vi.fn().mockReturnThis(),
+    type: vi.fn().mockReturnThis(),
+    status: vi.fn().mockReturnThis(),
+    send: vi.fn().mockReturnThis(),
+  };
 }
 
 function deferred<T>() {
@@ -79,7 +88,10 @@ describe('KoboDownloadService', () => {
     reply = makeReply();
     stream = Object.assign(new EventEmitter(), { destroy: vi.fn() });
     handle = {
-      stat: vi.fn().mockImplementation(() => statMock('' as never)),
+      stat: vi.fn().mockImplementation(async () => {
+        const { size } = (await statMock('' as never)) as { size: number };
+        return { size: BigInt(size), mtimeNs: MTIME_NS, ino: INODE };
+      }),
       close: vi.fn().mockResolvedValue(undefined),
       createReadStream: vi.fn().mockImplementation(() => readStreamMock(openMock.mock.calls.at(-1)![0] as never)),
     };
@@ -332,5 +344,62 @@ describe('KoboDownloadService', () => {
     expect(rm).not.toHaveBeenCalled();
     stream.emit('close');
     expect(rm).toHaveBeenCalledExactlyOnceWith(TEMP_DIR, { recursive: true, force: true });
+  });
+
+  describe('ranges', () => {
+    const etag = fileValidators({ id: 22, size: 4096, mtimeNs: MTIME_NS, ino: INODE }).etag;
+
+    it('resumes the delivered file from a validated range on the descriptor it hashed', async () => {
+      reply = makeReply({ range: 'bytes=1000-', 'if-range': etag });
+      await service.streamBook(7, 11, reply as never);
+      expect(reply.status).toHaveBeenCalledWith(206);
+      expect(reply.header).toHaveBeenCalledWith('ETag', etag);
+      expect(reply.header).toHaveBeenCalledWith('Content-Range', 'bytes 1000-4095/4096');
+      expect(reply.header).toHaveBeenCalledWith('Content-Length', 3096);
+      expect(handle.createReadStream).toHaveBeenCalledWith({ start: 1000, end: 4095 });
+      expect(deps.repository.registerDeliveredHash).toHaveBeenCalledWith(22, DELIVERED_HASH);
+    });
+
+    it('sends the whole file when If-Range names another file', async () => {
+      reply = makeReply({ range: 'bytes=1000-', 'if-range': '"another-file"' });
+      await service.streamBook(7, 11, reply as never);
+      expect(reply.status).not.toHaveBeenCalled();
+      expect(reply.header).toHaveBeenCalledWith('Content-Length', 4096);
+      expect(handle.createReadStream).toHaveBeenCalledWith({ start: 0 });
+    });
+
+    it('ignores a range when conversion fails, since the partial copy is of the KEPUB', async () => {
+      deps.conversion.getKepubPath.mockRejectedValue(new Error('Conversion failed'));
+      reply = makeReply({ range: 'bytes=1000-' });
+      await service.streamBook(7, 11, reply as never);
+      expect(openMock).toHaveBeenCalledExactlyOnceWith(SOURCE, 'r');
+      expect(reply.status).not.toHaveBeenCalled();
+      expect(reply.header).toHaveBeenCalledWith('Accept-Ranges', 'none');
+      expect(reply.header).not.toHaveBeenCalledWith('ETag', expect.anything());
+      expect(reply.header).toHaveBeenCalledWith('Content-Length', 4096);
+      expect(handle.createReadStream).toHaveBeenCalledWith({ start: 0 });
+    });
+
+    it('ignores a range on a narration-free rebuild, which is new on every request', async () => {
+      setFile({ mediaOverlayAvailable: true });
+      deps.settings.getSettings.mockResolvedValue({ convertToKepub: false, forceEnableHyphenation: false, kepubConversionLimitMb: 10 });
+      reply = makeReply({ range: 'bytes=1000-' });
+      await service.streamBook(7, 11, reply as never);
+      expect(openMock).toHaveBeenCalledExactlyOnceWith(STRIPPED, 'r');
+      expect(reply.status).not.toHaveBeenCalled();
+      expect(reply.header).toHaveBeenCalledWith('Accept-Ranges', 'none');
+      expect(handle.createReadStream).toHaveBeenCalledWith({ start: 0 });
+    });
+
+    it('closes the descriptor and removes a rebuild when no body goes out', async () => {
+      setFile({ mediaOverlayAvailable: true });
+      reply = makeReply({ range: 'bytes=999999-', 'if-range': etag });
+      await service.streamBook(7, 11, reply as never);
+      expect(openMock).toHaveBeenCalledExactlyOnceWith(CONVERTED, 'r');
+      expect(reply.status).toHaveBeenCalledWith(416);
+      expect(handle.createReadStream).not.toHaveBeenCalled();
+      expect(handle.close).toHaveBeenCalledTimes(1);
+      expect(rm).toHaveBeenCalledExactlyOnceWith(TEMP_DIR, { recursive: true, force: true });
+    });
   });
 });

@@ -1,4 +1,3 @@
-import type { ReadStream } from 'fs';
 import { mkdtemp, open, rm, stat } from 'fs/promises';
 import type { FileHandle } from 'fs/promises';
 import { tmpdir } from 'os';
@@ -9,6 +8,7 @@ import { HttpAdapterHost } from '@nestjs/core';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 
 import { computeFileHashFromHandle } from '../../../common/utils/file-hash.utils';
+import { requestConditionalHeaders, sendOpenedFile } from '../../../common/utils/file-range.utils';
 import { sanitizeLogValue } from '../../../common/utils/log-sanitize.utils';
 import { DeliverySelectionService } from '../../book/delivery-selection.service';
 import { KoboDeliveryService } from './kobo-delivery.service';
@@ -24,6 +24,12 @@ interface AudiolessCopy {
   path: string;
   size: number;
   cleanup: () => Promise<void>;
+}
+
+interface StreamFileOptions {
+  cleanup?: () => Promise<void>;
+  /** A fresh rebuild or a fallback is not the file a partial copy on this URL came from. */
+  ignoreRange?: boolean;
 }
 
 const MIME: Record<string, string> = {
@@ -123,7 +129,7 @@ export class KoboDownloadService implements OnModuleInit {
         );
       }
       if (audioless) {
-        return this.streamFile(audioless.path, file.id, 'epub', reply, audioless.cleanup);
+        return this.streamFile(audioless.path, file.id, 'epub', reply, { cleanup: audioless.cleanup, ignoreRange: true });
       }
     }
 
@@ -153,19 +159,18 @@ export class KoboDownloadService implements OnModuleInit {
     }
   }
 
-  private async streamFile(absolutePath: string, fileId: number, format: string, reply: FastifyReply, cleanup?: () => Promise<void>) {
+  private async streamFile(absolutePath: string, fileId: number, format: string, reply: FastifyReply, options: StreamFileOptions = {}) {
     const startedAt = Date.now();
     let handle: FileHandle | undefined;
-    let stream: ReadStream | undefined;
     let cleanupStarted = false;
     const release = async () => {
       if (cleanupStarted) return;
       cleanupStarted = true;
-      await cleanup?.().catch(() => undefined);
+      await options.cleanup?.().catch(() => undefined);
     };
     try {
       handle = await open(absolutePath, 'r');
-      const [{ size }, hash] = await Promise.all([handle.stat(), computeFileHashFromHandle(handle)]);
+      const [stats, hash] = await Promise.all([handle.stat({ bigint: true }), computeFileHashFromHandle(handle)]);
       // Persist the identity of the bytes being sent, including cache hits and fallback EPUBs.
       // File history preserves ambiguity and never replaces a user's explicit hash link.
       await this.hashRegistration.record(fileId, hash).catch((error: unknown) => {
@@ -173,16 +178,14 @@ export class KoboDownloadService implements OnModuleInit {
           `[kobo.download_hash_registration] [fail] fileId=${fileId} durationMs=${Date.now() - startedAt} errorClass=${error instanceof Error ? error.name : 'UnknownError'} error="${sanitizeLogValue(error instanceof Error ? error.message : String(error))}" - identity registration failed`,
         );
       });
-      reply.header('Content-Length', size);
       reply.header('Content-Disposition', `attachment; filename="book-${fileId}.${format}"`);
       reply.type(MIME[format] ?? 'application/octet-stream');
       // Hash and stream the same open file even if its cache path is replaced concurrently.
-      stream = handle.createReadStream({ start: 0 });
+      const opened = { handle, identity: { id: fileId, size: Number(stats.size), mtimeNs: stats.mtimeNs, ino: stats.ino } };
+      handle = undefined;
       // A temp rebuild is only safe to delete once the response has finished reading it.
-      if (cleanup) stream.once('close', () => void release());
-      reply.send(stream);
+      await sendOpenedFile(reply, opened, options.ignoreRange ? null : requestConditionalHeaders(reply), () => void release());
     } catch (err) {
-      stream?.destroy();
       await handle?.close().catch(() => undefined);
       await release();
       if ((err as NodeJS.ErrnoException).code === 'ENOENT' || (err as NodeJS.ErrnoException).code === 'ENOTDIR') {
@@ -220,7 +223,7 @@ export class KoboDownloadService implements OnModuleInit {
     // Whichever file is actually sent owns the cleanup, so a temp rebuild is never removed while
     // the response is still reading it.
     return cachedPath
-      ? this.streamFile(cachedPath, fileId, 'kepub.epub', reply, cleanup)
-      : this.streamFile(sourcePath, fileId, 'epub', reply, cleanup);
+      ? this.streamFile(cachedPath, fileId, 'kepub.epub', reply, { cleanup })
+      : this.streamFile(sourcePath, fileId, 'epub', reply, { cleanup, ignoreRange: true });
   }
 }

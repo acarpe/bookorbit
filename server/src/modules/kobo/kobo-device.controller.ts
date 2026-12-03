@@ -14,6 +14,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { RouteConfig } from '@nestjs/platform-fastify';
 import { randomUUID } from 'crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
@@ -93,6 +94,7 @@ export class KoboDeviceController {
   }
 
   @Get('v1/books/:bookId/download')
+  @RouteConfig({ compress: false })
   async download(
     @Param('bookId') bookId: string,
     @CurrentUser() user: RequestUser,
