@@ -40,6 +40,9 @@ RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
 
 COPY packages/ ./packages/
 COPY server/ ./server/
+# nest build's type check outgrows Node's default heap on a builder with less than about
+# 16 GB of memory. Such a builder passes --build-arg NODE_OPTIONS=--max-old-space-size=4096.
+ARG NODE_OPTIONS
 RUN pnpm --config.verify-deps-before-run=false --filter server run build
 
 # pnpm deploy prunes to prod deps; dist/ is gitignored so copy it in after.
